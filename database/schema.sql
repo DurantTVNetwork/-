@@ -1,0 +1,70 @@
+-- DURANT TV production schema for Supabase (PostgreSQL)
+create extension if not exists pgcrypto;
+create type public.app_role as enum ('reader','reporter','fact_checker','editor','managing_editor','admin','super_admin');
+create type public.article_status as enum ('draft','in_review','approved','published','archived','rejected');
+create table if not exists public.profiles(id uuid primary key references auth.users(id) on delete cascade, display_name text not null default '', role public.app_role not null default 'reader', avatar_url text, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table if not exists public.articles(id uuid primary key default gen_random_uuid(), title text not null, slug text not null unique, excerpt text not null default '', body text not null, category text not null, tags text[] not null default '{}', featured_image_url text, image_alt text, author_id uuid not null references public.profiles(id), author_name text, status public.article_status not null default 'draft', is_featured boolean not null default false, is_breaking boolean not null default false, published_at timestamptz, created_at timestamptz not null default now(), updated_at timestamptz not null default now(), version integer not null default 1, correction_note text, seo_title text, seo_description text);
+create index if not exists articles_public_feed_idx on public.articles(status,published_at desc);
+create index if not exists articles_breaking_published_idx on public.articles (published_at desc) where status = 'published' and is_breaking = true;
+create index if not exists articles_category_idx on public.articles(category,status,published_at desc);
+create index if not exists articles_search_idx on public.articles using gin(to_tsvector('english',coalesce(title,'')||' '||coalesce(excerpt,'')||' '||coalesce(body,'')));
+create table if not exists public.article_revisions(id uuid primary key default gen_random_uuid(), article_id uuid not null references public.articles(id) on delete cascade, editor_id uuid not null references public.profiles(id), snapshot jsonb not null, created_at timestamptz not null default now());
+create table if not exists public.saved_stories(user_id uuid not null references public.profiles(id) on delete cascade, article_id uuid not null references public.articles(id) on delete cascade, created_at timestamptz not null default now(), primary key(user_id,article_id));
+create table if not exists public.user_notifications(id uuid primary key default gen_random_uuid(), user_id uuid not null references public.profiles(id) on delete cascade, title text not null, body text not null default '', kind text not null default 'general', target_url text, read_at timestamptz, created_at timestamptz not null default now());
+create index if not exists user_notifications_user_idx on public.user_notifications(user_id,created_at desc);
+create table if not exists public.program_schedule(id uuid primary key default gen_random_uuid(), program_title text not null, description text default '', starts_at timestamptz not null, ends_at timestamptz not null, stream_url text, status text not null default 'scheduled', created_by uuid references public.profiles(id), created_at timestamptz not null default now(), check(ends_at>starts_at));
+create table if not exists public.newsletter_subscribers(id uuid primary key default gen_random_uuid(), email text not null unique, status text not null default 'active', consent_at timestamptz not null, created_at timestamptz not null default now());
+create table if not exists public.media_assets(id uuid primary key default gen_random_uuid(), storage_path text not null, public_url text, media_type text not null, alt_text text, credit text, rights_status text not null default 'pending', rights_expiry timestamptz, uploaded_by uuid references public.profiles(id), created_at timestamptz not null default now());
+create table if not exists public.sponsors(id uuid primary key default gen_random_uuid(), name text not null, logo_url text, website_url text, status text not null default 'inactive', disclosure_text text, created_at timestamptz not null default now());
+create table if not exists public.sponsor_campaigns(id uuid primary key default gen_random_uuid(), sponsor_id uuid not null references public.sponsors(id), name text not null, placement text not null, starts_at timestamptz, ends_at timestamptz, status text not null default 'draft', created_at timestamptz not null default now());
+create table if not exists public.audit_logs(id uuid primary key default gen_random_uuid(), actor_id uuid references public.profiles(id), action text not null, entity_type text not null, entity_id text, details jsonb not null default '{}', created_at timestamptz not null default now());
+create or replace function public.current_role() returns public.app_role language sql stable security definer set search_path=public as $$ select role from public.profiles where id=auth.uid() $$;
+create or replace function public.has_editor_access() returns boolean language sql stable security definer set search_path=public as $$ select coalesce(public.current_role() in ('reporter','fact_checker','editor','managing_editor','admin','super_admin'),false) $$;
+create or replace function public.has_publish_access() returns boolean language sql stable security definer set search_path=public as $$ select coalesce(public.current_role() in ('managing_editor','admin','super_admin'),false) $$;
+create or replace function public.is_admin() returns boolean language sql stable security definer set search_path=public as $$ select coalesce(public.current_role() in ('admin','super_admin'),false) $$;
+create or replace function public.create_profile_for_user() returns trigger language plpgsql security definer set search_path=public as $$ begin insert into public.profiles(id,display_name) values(new.id,coalesce(new.raw_user_meta_data->>'display_name','')); return new; end $$;
+drop trigger if exists on_auth_user_created_profile on auth.users;
+create trigger on_auth_user_created_profile after insert on auth.users for each row execute procedure public.create_profile_for_user();
+create or replace function public.log_article_revision() returns trigger language plpgsql security definer set search_path=public as $$ begin if tg_op='UPDATE' then insert into public.article_revisions(article_id,editor_id,snapshot) values(old.id,auth.uid(),to_jsonb(old)); new.updated_at=now(); new.version=old.version+1; end if; return new; end $$;
+drop trigger if exists article_revision_trigger on public.articles;
+create trigger article_revision_trigger before update on public.articles for each row execute procedure public.log_article_revision();
+
+alter table public.profiles enable row level security; alter table public.articles enable row level security; alter table public.article_revisions enable row level security; alter table public.saved_stories enable row level security; alter table public.user_notifications enable row level security;
+create table if not exists public.push_subscriptions(id uuid primary key default gen_random_uuid(),user_id uuid not null references public.profiles(id) on delete cascade,endpoint text not null unique,subscription jsonb not null,created_at timestamptz not null default now());
+alter table public.push_subscriptions enable row level security; alter table public.program_schedule enable row level security; alter table public.newsletter_subscribers enable row level security; alter table public.media_assets enable row level security; alter table public.sponsors enable row level security; alter table public.sponsor_campaigns enable row level security; alter table public.audit_logs enable row level security;
+create policy "profiles read own or admins" on public.profiles for select using(id=auth.uid() or public.is_admin());
+create or replace function public.protect_profile_role() returns trigger language plpgsql security definer set search_path=public as $$ begin if new.role is distinct from old.role and public.current_role() <> 'super_admin' then raise exception 'Only a super administrator can change user roles'; end if; return new; end $$;
+drop trigger if exists protect_profile_role_trigger on public.profiles;
+create trigger protect_profile_role_trigger before update on public.profiles for each row execute procedure public.protect_profile_role();
+create policy "profiles update own basic fields" on public.profiles for update using(id=auth.uid()) with check(id=auth.uid());
+create policy "super admins update profiles" on public.profiles for update using(public.current_role()='super_admin') with check(public.current_role()='super_admin');
+create policy "public read published articles" on public.articles for select using(status='published' and published_at<=now() or public.has_editor_access());
+create policy "reporters create articles" on public.articles for insert with check(public.has_editor_access() and author_id=auth.uid() and (public.has_publish_access() or status in ('draft','in_review')));
+create policy "editor update own or publisher access" on public.articles for update using(public.has_editor_access() and (author_id=auth.uid() or public.has_publish_access())) with check(public.has_publish_access() or (public.has_editor_access() and author_id=auth.uid() and status in ('draft','in_review','rejected')));
+create policy "publisher delete articles" on public.articles for delete using(public.has_publish_access());
+create policy "editors read revisions" on public.article_revisions for select using(public.has_editor_access());
+create policy "users manage own saved stories" on public.saved_stories for all using(user_id=auth.uid()) with check(user_id=auth.uid());
+create policy "users read own notifications" on public.user_notifications for select using(user_id=auth.uid());
+create policy "users update own notifications" on public.user_notifications for update using(user_id=auth.uid()) with check(user_id=auth.uid());
+create policy "users manage own push subscriptions" on public.push_subscriptions for all using(user_id=auth.uid()) with check(user_id=auth.uid());
+create policy "admins create notifications" on public.user_notifications for insert with check(public.is_admin());
+create policy "public read schedule" on public.program_schedule for select using(status='scheduled' or status='live');
+create policy "admins manage schedule" on public.program_schedule for all using(public.is_admin()) with check(public.is_admin());
+create policy "public subscribe newsletter" on public.newsletter_subscribers for insert with check(status='active');
+create policy "admins manage newsletter" on public.newsletter_subscribers for select using(public.is_admin());
+create policy "editors manage media" on public.media_assets for all using(public.has_editor_access()) with check(public.has_editor_access());
+create policy "public read active sponsors" on public.sponsors for select using(status='active');
+create policy "admins manage sponsors" on public.sponsors for all using(public.is_admin()) with check(public.is_admin());
+create policy "admins manage campaigns" on public.sponsor_campaigns for all using(public.is_admin()) with check(public.is_admin());
+create policy "admins read audit" on public.audit_logs for select using(public.is_admin());
+create policy "authenticated audit insert" on public.audit_logs for insert with check(auth.uid()=actor_id);
+
+-- Enable realtime for notification delivery to signed-in clients.
+alter publication supabase_realtime add table public.user_notifications;
+
+-- Create a public media bucket; restrict writes to newsroom roles.
+insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types) values('durant-media','durant-media',true,10485760,array['image/jpeg','image/png','image/webp','image/avif','audio/mpeg','video/mp4']) on conflict(id) do nothing;
+create policy "public read DURANT media" on storage.objects for select using(bucket_id='durant-media');
+create policy "newsroom upload DURANT media" on storage.objects for insert with check(bucket_id='durant-media' and public.has_editor_access());
+create policy "newsroom update DURANT media" on storage.objects for update using(bucket_id='durant-media' and public.has_editor_access()) with check(bucket_id='durant-media' and public.has_editor_access());
+create policy "admins delete DURANT media" on storage.objects for delete using(bucket_id='durant-media' and public.is_admin());
