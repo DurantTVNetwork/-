@@ -1,8 +1,9 @@
-/* Public browser configuration only. Never put a service-role key here. */
+
+/* DURANT TV — Supabase public configuration */
 window.DURANT_CONFIG = {
-  supabaseUrl: "",
-  supabaseAnonKey: "",
-  siteUrl: window.location.origin,
+  supabaseUrl: "https://anviegsejmhaudgycdzz.supabase.co",
+  supabaseAnonKey: "sb_publishable_lFkSQ-u07R3AOhfADEfkrA_UN9HZvBK",
+  siteUrl: "https://duranttvnetwork.github.io/-/",
   vapidPublicKey: "",
   livePlaybackUrl: ""
 };
