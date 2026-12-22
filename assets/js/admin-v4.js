@@ -18,7 +18,17 @@
     $('#v4-login-form').addEventListener('submit',login);
     $('#v4-signout').addEventListener('click',async()=>{await db.auth.signOut();location.reload();});
     const {data:{session}}=await db.auth.getSession(); if(session) await enter(session.user); else {$('#v4-login').hidden=false;say('Sign in with an authorised newsroom account.');}
-    db.auth.onAuthStateChange((_event,session)=>{if(!session)location.reload();});
+    db.auth.onAuthStateChange((event,session)=>{
+      // Supabase emits INITIAL_SESSION with a null session for signed-out visitors.
+      // Reloading for every null session creates an endless refresh/flicker loop.
+      // React only to an actual SIGNED_OUT event and keep the login screen in place.
+      if(event==='SIGNED_OUT'){
+        $('#v4-workspace').hidden=true;
+        $('#v4-login').hidden=false;
+        $('#v4-identity').textContent='You are signed out.';
+        say('Sign in with an authorised newsroom account.');
+      }
+    });
     document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>activate(b.dataset.tab)));
   }
   async function login(e){e.preventDefault();const f=new FormData(e.currentTarget);const {data,error}=await db.auth.signInWithPassword({email:f.get('email'),password:f.get('password')});if(error)return say(err(error),true);await enter(data.user);}
